@@ -2,6 +2,7 @@ package com.example.noballdetector
 
 import androidx.camera.core.ImageProxy
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
@@ -40,6 +41,11 @@ class BallTracker {
     private var prevWidth: Int = 0
     private var prevHeight: Int = 0
 
+    // Pre-allocated buffers for fast, zero-GC blob detection at 60 FPS
+    private var matchMask = BooleanArray(0)
+    private var visited = BooleanArray(0)
+    private var bfsQueue = IntArray(0)
+
     private val recentPoints = ArrayDeque<Pair<NormalizedPoint, Long>>()
     private var isFalling = false
     private var maxYPoint: NormalizedPoint? = null
@@ -47,7 +53,13 @@ class BallTracker {
 
     private val cooldownMs = 2000L
     private val motionThreshold = 22
-    private val minMovingColorPixels = 16
+
+    // Ball shape & size thresholds (in downsampled grid pixels, step = 3)
+    private val minBlobPixels = 8
+    private val maxBlobPixels = 450
+    private val minAspectRatio = 0.52f   // 1.0 = perfect square/circle (allows slight motion blur)
+    private val minFillRatio = 0.42f     // Circle fills ~0.785 of its bounding box
+    private val maxFillRatio = 0.95f
 
     fun analyzeFrame(image: ImageProxy): TrackingResult {
         val now = System.currentTimeMillis()
@@ -70,17 +82,23 @@ class BallTracker {
         val step = 3
         val gridW = width / step
         val gridH = height / step
-        val currentLuma = ByteArray(gridW * gridH)
+        val gridSize = gridW * gridH
 
+        if (matchMask.size != gridSize) {
+            matchMask = BooleanArray(gridSize)
+            visited = BooleanArray(gridSize)
+            bfsQueue = IntArray(gridSize)
+        } else {
+            matchMask.fill(false)
+            visited.fill(false)
+        }
+
+        val currentLuma = ByteArray(gridSize)
         val previous = prevLuma
         val hasPrev = previous != null && prevWidth == gridW && prevHeight == gridH
-
-        var sumX = 0L
-        var sumY = 0L
-        var matchCount = 0
-
         val preset = colorPreset
 
+        var anyMatch = false
         var gy = 0
         var y = 0
         while (y < height && gy < gridH) {
@@ -103,9 +121,8 @@ class BallTracker {
                         val v = (vBuffer.get(uvIdx).toInt() and 0xFF) - 128
 
                         if (matchesBallColor(luma, u, v, preset)) {
-                            sumX += x
-                            sumY += y
-                            matchCount++
+                            matchMask[gridIdx] = true
+                            anyMatch = true
                         }
                     }
                 }
@@ -120,35 +137,33 @@ class BallTracker {
         prevWidth = gridW
         prevHeight = gridH
 
-        if (matchCount < minMovingColorPixels) {
-            val lastTs = recentPoints.lastOrNull()?.second ?: 0L
-            if (now - lastTs > 250L) {
-                isFalling = false
-                maxYPoint = null
-                recentPoints.clear()
-            }
+        if (!anyMatch) {
+            resetIfStale(now)
             return TrackingResult(ballPosition = null, bounceEvent = null)
         }
 
-        val rawNormX = (sumX.toFloat() / matchCount) / width.toFloat()
-        val rawNormY = (sumY.toFloat() / matchCount) / height.toFloat()
-        val screenPoint = mapToScreenCoordinates(rawNormX, rawNormY, rotation)
+        val lastEntry = recentPoints.lastOrNull()
+        val lastPoint = if (lastEntry != null && (now - lastEntry.second) < 180L) lastEntry.first else null
+
+        val bestBall = findBestBallBlob(gridW, gridH, rotation, lastPoint)
+        if (bestBall == null) {
+            resetIfStale(now)
+            return TrackingResult(ballPosition = null, bounceEvent = null)
+        }
 
         var bounceEvent: BounceEvent? = null
-
         val prevPoint = recentPoints.lastOrNull()?.first
-        recentPoints.addLast(screenPoint to now)
+        recentPoints.addLast(bestBall to now)
         if (recentPoints.size > 8) recentPoints.removeFirst()
 
         if (prevPoint != null && (now - lastBounceTimeMs) > cooldownMs) {
-            val dy = screenPoint.y - prevPoint.y
+            val dy = bestBall.y - prevPoint.y
 
-            // Tuned for 60 FPS (smaller per-frame vertical displacement than 30 FPS)
             if (dy > 0.007f) {
                 isFalling = true
                 val currentMax = maxYPoint
-                if (currentMax == null || screenPoint.y > currentMax.y) {
-                    maxYPoint = screenPoint
+                if (currentMax == null || bestBall.y > currentMax.y) {
+                    maxYPoint = bestBall
                 }
             } else if (isFalling && dy < -0.006f) {
                 val landingPoint = maxYPoint ?: prevPoint
@@ -162,7 +177,125 @@ class BallTracker {
             }
         }
 
-        return TrackingResult(ballPosition = screenPoint, bounceEvent = bounceEvent)
+        return TrackingResult(ballPosition = bestBall, bounceEvent = bounceEvent)
+    }
+
+    private fun findBestBallBlob(
+        gridW: Int,
+        gridH: Int,
+        rotation: Int,
+        lastPoint: NormalizedPoint?
+    ): NormalizedPoint? {
+        var bestPoint: NormalizedPoint? = null
+        var bestScore = Float.NEGATIVE_INFINITY
+
+        val gridSize = gridW * gridH
+        for (idx in 0 until gridSize) {
+            if (!matchMask[idx] || visited[idx]) continue
+
+            // BFS flood-fill to extract one connected object
+            var head = 0
+            var tail = 0
+            bfsQueue[tail++] = idx
+            visited[idx] = true
+
+            var count = 0
+            var sumX = 0L
+            var sumY = 0L
+            var minX = gridW
+            var maxX = 0
+            var minY = gridH
+            var maxY = 0
+
+            while (head < tail) {
+                val curr = bfsQueue[head++]
+                val cx = curr % gridW
+                val cy = curr / gridW
+
+                count++
+                sumX += cx
+                sumY += cy
+                if (cx < minX) minX = cx
+                if (cx > maxX) maxX = cx
+                if (cy < minY) minY = cy
+                if (cy > maxY) maxY = cy
+
+                // 4-connected neighbors
+                if (cx > 0) {
+                    val n = curr - 1
+                    if (matchMask[n] && !visited[n]) {
+                        visited[n] = true
+                        bfsQueue[tail++] = n
+                    }
+                }
+                if (cx + 1 < gridW) {
+                    val n = curr + 1
+                    if (matchMask[n] && !visited[n]) {
+                        visited[n] = true
+                        bfsQueue[tail++] = n
+                    }
+                }
+                if (cy > 0) {
+                    val n = curr - gridW
+                    if (matchMask[n] && !visited[n]) {
+                        visited[n] = true
+                        bfsQueue[tail++] = n
+                    }
+                }
+                if (cy + 1 < gridH) {
+                    val n = curr + gridW
+                    if (matchMask[n] && !visited[n]) {
+                        visited[n] = true
+                        bfsQueue[tail++] = n
+                    }
+                }
+            }
+
+            // 1. Size check (reject tiny noise and huge body/shirt blobs)
+            if (count < minBlobPixels || count > maxBlobPixels) continue
+
+            val bw = (maxX - minX + 1)
+            val bh = (maxY - minY + 1)
+
+            // 2. Aspect ratio check (reject long/thin shapes like arms or lines)
+            val aspectRatio = min(bw, bh).toFloat() / max(bw, bh).toFloat()
+            if (aspectRatio < minAspectRatio) continue
+
+            // 3. Circularity / Fill ratio check (circle fills ~0.785 of bounding box)
+            val fillRatio = count.toFloat() / (bw * bh).toFloat()
+            if (fillRatio < minFillRatio || fillRatio > maxFillRatio) continue
+
+            val normX = (sumX.toFloat() / count) / gridW.toFloat()
+            val normY = (sumY.toFloat() / count) / gridH.toFloat()
+            val candidate = mapToScreenCoordinates(normX, normY, rotation)
+
+            // Score: closer to a perfect circle + closer to previous ball position
+            val circularityScore = 1f - abs(fillRatio - 0.785f)
+            val shapeScore = aspectRatio + circularityScore
+            val proximityBonus = if (lastPoint != null) {
+                val dist = hypot(candidate.x - lastPoint.x, candidate.y - lastPoint.y)
+                (1f - dist).coerceAtLeast(0f) * 1.5f
+            } else {
+                0f
+            }
+
+            val totalScore = shapeScore + proximityBonus
+            if (totalScore > bestScore) {
+                bestScore = totalScore
+                bestPoint = candidate
+            }
+        }
+
+        return bestPoint
+    }
+
+    private fun resetIfStale(now: Long) {
+        val lastTs = recentPoints.lastOrNull()?.second ?: 0L
+        if (now - lastTs > 250L) {
+            isFalling = false
+            maxYPoint = null
+            recentPoints.clear()
+        }
     }
 
     private fun evaluateVerdict(bounceX: Float): DeliveryVerdict {
