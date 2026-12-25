@@ -46,8 +46,8 @@ class BallTracker {
     private var lastBounceTimeMs: Long = 0L
 
     private val cooldownMs = 2000L
-    private val motionThreshold = 24
-    private val minMovingColorPixels = 18
+    private val motionThreshold = 22
+    private val minMovingColorPixels = 16
 
     fun analyzeFrame(image: ImageProxy): TrackingResult {
         val now = System.currentTimeMillis()
@@ -121,9 +121,8 @@ class BallTracker {
         prevHeight = gridH
 
         if (matchCount < minMovingColorPixels) {
-            // Reset falling state if ball disappears for > 300ms
             val lastTs = recentPoints.lastOrNull()?.second ?: 0L
-            if (now - lastTs > 300L) {
+            if (now - lastTs > 250L) {
                 isFalling = false
                 maxYPoint = null
                 recentPoints.clear()
@@ -137,23 +136,21 @@ class BallTracker {
 
         var bounceEvent: BounceEvent? = null
 
-        // Track vertical velocity to detect bounce (Y increases downward in screen coords)
         val prevPoint = recentPoints.lastOrNull()?.first
         recentPoints.addLast(screenPoint to now)
-        if (recentPoints.size > 6) recentPoints.removeFirst()
+        if (recentPoints.size > 8) recentPoints.removeFirst()
 
         if (prevPoint != null && (now - lastBounceTimeMs) > cooldownMs) {
             val dy = screenPoint.y - prevPoint.y
 
-            if (dy > 0.012f) {
-                // Ball is moving downward toward the pitch
+            // Tuned for 60 FPS (smaller per-frame vertical displacement than 30 FPS)
+            if (dy > 0.007f) {
                 isFalling = true
                 val currentMax = maxYPoint
                 if (currentMax == null || screenPoint.y > currentMax.y) {
                     maxYPoint = screenPoint
                 }
-            } else if (isFalling && dy < -0.010f) {
-                // Ball just reversed upward -> bounce detected!
+            } else if (isFalling && dy < -0.006f) {
                 val landingPoint = maxYPoint ?: prevPoint
                 val verdict = evaluateVerdict(landingPoint.x)
                 bounceEvent = BounceEvent(landingPoint, verdict, now)

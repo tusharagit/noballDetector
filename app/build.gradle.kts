@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.noballdetector"
         minSdk = 28
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
     }
 
     buildTypes {
